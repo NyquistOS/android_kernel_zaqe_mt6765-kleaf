@@ -5,6 +5,7 @@ exports_files(
     [
         "mgk.bzl",
         "mgk_ko.bzl",
+        "module_signing.bzl",
     ],
     visibility = ["//visibility:public"],
 )

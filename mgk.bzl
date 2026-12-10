@@ -24,8 +24,21 @@ build variant (`eng`, `userdebug`, `user`) it defines:
   `kernel_device_modules-6.6`.
 - `<name>_customer_modules_install.<variant>`: all modules, installed with
   depmod.
-- `<name>_customer_dist.<variant>`: copies all of the above to a dist
-  directory.
+- `<name>_signed_modules.<variant>`: the modules of the device kernel build
+  and of the module install, signed (see below).
+- `<name>_customer_dist.<variant>`: copies the kernel image, the GKI
+  modules, the config and device trees of the device kernel build and the
+  signed modules to a dist directory.
+
+Every module must be signed with the module signing key of the builder,
+given with `--repo_env=KERNEL_MODULE_SIGNING_KEY` (see
+`kleaf/module_signing_key.bzl`); the kernel rejects any other module
+(`CONFIG_MODULE_SIG_FORCE`, from `kernel/configs/module_sig.config` of
+the kernel_device_modules tree). The kernel image build embeds the
+certificate of the key and signs its own modules. The modules of the
+device kernel build and the out-of-tree modules are signed afterwards with
+the same key by `signed_modules`, as Kbuild cannot sign the modules of a
+mixed build.
 
 The module lists are MediaTek's, shared by its internal and customer
 builds. Only the customer set is built: MediaTek internal modules have no
@@ -42,6 +55,7 @@ load(
     "kernel_modules_install",
 )
 load("@mgk_info//:dict.bzl", "DEFCONFIG_OVERLAYS")
+load(":module_signing.bzl", "module_signing_key_defconfig", "signed_modules")
 
 KERNEL_VERSION = "6.6"
 KERNEL_DIR = "kernel-" + KERNEL_VERSION
@@ -51,6 +65,12 @@ DEVICE_MODULES_DIR = "kernel_device_modules-" + KERNEL_VERSION
 MGK_PROJECTS = ["mgk_64_k66"]
 
 BUILD_VARIANTS = ["eng", "userdebug", "user"]
+
+# The module signing key of the builder, see kleaf/module_signing_key.bzl.
+MODULE_SIGNING_KEY = "@kernel_module_signing_key//:signing_key.pem"
+
+# Module signing policy, in the kernel_device_modules tree.
+MODULE_SIG_DEFCONFIG = "kernel/configs/module_sig.config"
 
 def kleaf_module_target(label, project, variant):
     """Returns the target of an out-of-tree module for a project and variant.
@@ -274,6 +294,18 @@ def define_mgk(
         "user": common_user_modules,
     }
 
+    # Applied last to every build, and checked by Kleaf against the final
+    # .config: the module signing policy and the key.
+    module_signing_key_defconfig(
+        name = "{}_module_signing_key_defconfig".format(name),
+        key = MODULE_SIGNING_KEY,
+        kernel_dir = KERNEL_DIR,
+    )
+    module_sig_defconfig_fragments = [
+        MODULE_SIG_DEFCONFIG,
+        ":{}_module_signing_key_defconfig".format(name),
+    ]
+
     for variant in BUILD_VARIANTS:
         base = "{}_kernel_aarch64.{}".format(name, variant)
         device_build = "{}.{}".format(name, variant)
@@ -294,11 +326,19 @@ def define_mgk(
         )
 
         # Kernel image and GKI modules. A user kernel is a plain GKI kernel
-        # (no Kconfig.ext), and its modules are the GKI ones.
+        # (no Kconfig.ext), and its modules are the GKI ones. The image
+        # embeds the certificate of the module signing key, and the GKI
+        # modules are signed by make modules_install. sign-file and the
+        # certificate sign the other modules, in signed_modules below.
         kernel_build(
             name = base,
-            srcs = ["//{}:kernel_aarch64_sources".format(KERNEL_DIR), ":mgk_configs"],
+            srcs = [
+                "//{}:kernel_aarch64_sources".format(KERNEL_DIR),
+                ":mgk_configs",
+                MODULE_SIGNING_KEY,
+            ],
             build_config = ":kernel_aarch64_{}_build_config.{}".format(name, variant),
+            defconfig_fragments = module_sig_defconfig_fragments,
             kconfig_ext = None if variant == "user" else ":Kconfig.ext",
             make_goals = [
                 "PAHOLE_FLAGS=--btf_gen_floats",
@@ -309,12 +349,18 @@ def define_mgk(
             ],
             strip_modules = True,
             outs = DEFAULT_GKI_OUTS,
+            implicit_outs = [
+                "certs/signing_key.x509",
+                "scripts/sign-file",
+            ],
             module_outs = [] if variant == "user" else common[variant],
             module_implicit_outs = common_modules if variant == "user" else [],
             trim_nonlisted_kmi = False,
         )
 
-        # MediaTek drivers and device trees, on top of the kernel above.
+        # MediaTek drivers and device trees, on top of the kernel above. Its
+        # modules, and the out-of-tree modules built against it, are
+        # stripped here and signed in signed_modules below.
         kernel_build(
             name = device_build,
             srcs = ["//{}:kernel_aarch64_sources".format(KERNEL_DIR), ":{}_sources".format(name)],
@@ -322,12 +368,12 @@ def define_mgk(
             module_outs = [] if variant == "user" else common[variant],
             module_implicit_outs = common[variant] if variant == "user" else [],
             build_config = ":{}_build_config.{}".format(name, variant),
+            defconfig_fragments = module_sig_defconfig_fragments,
             kconfig_ext = ":Kconfig.ext",
             dtstree = dtstree if dtbs else None,
             make_goals = ["modules"] + dtbs,
-            strip_modules = False,
+            strip_modules = True,
             base_kernel = ":" + base,
-            module_signing_key = "certs/mtk_signing_key.pem",
             modules_prepare_force_generate_headers = True,
             kmi_symbol_list = symbol_list,
             trim_nonlisted_kmi = False,
@@ -352,17 +398,33 @@ def define_mgk(
         )
 
         # Implicit outputs are not default outputs: list them explicitly.
-        user_modules = []
+        base_user_modules = []
+        device_user_modules = []
         if variant == "user":
-            user_modules = [":{}/{}".format(base, m) for m in common_modules]
-            user_modules += [":{}/{}".format(device_build, m) for m in common_user_modules]
+            base_user_modules = [":{}/{}".format(base, m) for m in common_modules]
+            device_user_modules = [":{}/{}".format(device_build, m) for m in common_user_modules]
 
+        signed_modules(
+            name = "{}_signed_modules.{}".format(name, variant),
+            srcs = [
+                ":" + device_build,
+                ":{}_customer_modules_install.{}".format(name, variant),
+            ] + device_user_modules,
+            key = MODULE_SIGNING_KEY,
+            certificate = ":{}/certs/signing_key.x509".format(base),
+            sign_file = ":{}/scripts/sign-file".format(base),
+            config = ":{}/.config".format(device_build),
+        )
+
+        # Only signed modules: those of the kernel image build and the
+        # signed ones, not the unsigned outputs of the device kernel build
+        # and of the module install.
         copy_to_dist_dir(
             name = "{}_customer_dist.{}".format(name, variant),
             data = [
                 ":" + base,
-                ":" + device_build,
-                ":{}_customer_modules_install.{}".format(name, variant),
-            ] + user_modules,
+                ":{}/.config".format(device_build),
+                ":{}_signed_modules.{}".format(name, variant),
+            ] + [":{}/{}".format(device_build, dtb) for dtb in dtbs] + base_user_modules,
             flat = False,
         )
