@@ -1,0 +1,21 @@
+# Copyright (C) 2026 The NyquistOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+# Defaults for the NyquistOS MT6765 kernel. The manifest links this file to
+# device.bazelrc at the top of the checkout, which build/kernel/kleaf's
+# common.bazelrc imports.
+
+# The Bazel of prebuilts/kernel-build-tools at the pinned commit has no
+# bundled JDK; run its server on the JDK of the checkout. The path is
+# relative to the top of the checkout, where tools/bazel is run.
+startup --server_javabase=prebuilts/jdk/jdk11/linux-x86
+
+# The workspace is defined by WORKSPACE, not by MODULE.bazel.
+common --noenable_bzlmod
+
+# Kernel config overlays applied on top of mgk_64_k66_defconfig.
+common --repo_env=DEFCONFIG_OVERLAYS=mt6765_overlay.config
+
+# The MediaTek modules use symbols outside the GKI symbol list of
+# kernel-6.6 (android/abi_gki_aarch64_mtk is not strict), as in the BSP.
+build --nokmi_symbol_list_violations_check

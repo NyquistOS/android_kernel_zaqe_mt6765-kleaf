@@ -1,0 +1,10 @@
+# Copyright (C) 2026 The NyquistOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+exports_files(
+    [
+        "mgk.bzl",
+        "mgk_ko.bzl",
+    ],
+    visibility = ["//visibility:public"],
+)
